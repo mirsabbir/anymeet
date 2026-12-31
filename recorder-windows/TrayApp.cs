@@ -65,7 +65,7 @@ sealed class TrayApp : ApplicationContext
     public async Task StartAsync()
     {
         if (state != State.Idle) return;  // the tray and the window can both ask
-        folder = Path.Combine(Preferences.MeetingsRoot, DateTime.Now.ToString("yyyy-MM-dd_HHmm"));
+        folder = MeetingStore.NewFolder(Preferences.MeetingsRoot, DateTime.Now);
         state = State.Starting;
         Render();
         try

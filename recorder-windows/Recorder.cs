@@ -59,7 +59,7 @@ sealed class MeetingCapture
         foreach (var (name, track) in new[] { ("microphone", mic), ("system audio", system) })
         {
             if (track == null) continue;
-            await Task.Run(track.Stop);  // AAC encoding takes a few seconds for a long meeting
+            await Task.Run(() => track.Stop());  // AAC encoding takes a few seconds for a long meeting
             if (track.Error != null) problems.Add($"{name}: {track.Error.Message}");
             if (track.Bytes == 0) problems.Add($"{name}: no audio was received");
             track.Dispose();

@@ -17,6 +17,7 @@ sealed class AudioTrack : IDisposable
     readonly IWaveIn capture;
     readonly string wavPath;
     readonly string m4aPath;
+    readonly FileStream file;
     readonly WaveFileWriter writer;
     readonly WaveFileWriter? live;  // live/<name>.wav, read while it grows by the live transcriber
     readonly Stopwatch clock = new();
@@ -25,12 +26,14 @@ sealed class AudioTrack : IDisposable
     public Exception? Error { get; private set; }
     public long Bytes => written;
 
-    public AudioTrack(bool loopback, string folder, string name, bool liveCopy)
+    /// <summary>`source` stands in for the device in the self-test.</summary>
+    public AudioTrack(bool loopback, string folder, string name, bool liveCopy, IWaveIn? source = null)
     {
-        capture = loopback ? new WasapiLoopbackCapture() : new WasapiCapture();
+        capture = source ?? (loopback ? new WasapiLoopbackCapture() : new WasapiCapture());
         wavPath = Path.Combine(folder, name + ".wav");
         m4aPath = Path.Combine(folder, name + ".m4a");
-        writer = new WaveFileWriter(wavPath, capture.WaveFormat);
+        file = new FileStream(wavPath, FileMode.Create, FileAccess.Write, FileShare.Read);
+        writer = new WaveFileWriter(file, capture.WaveFormat);
         if (liveCopy)
         {
             Directory.CreateDirectory(Path.Combine(folder, "live"));
@@ -39,6 +42,12 @@ sealed class AudioTrack : IDisposable
         capture.DataAvailable += (_, e) => Write(e.Buffer, e.BytesRecorded);
         capture.RecordingStopped += (_, e) => { if (e.Exception != null) Error = e.Exception; };
     }
+
+    /// <summary>What isn't being recorded right now.</summary>
+    public string? Problem => null;
+
+    /// <summary>Self-test: from now on the file can't be written.</summary>
+    public void BreakForTest() => file.Close();
 
     public void Start()
     {
@@ -81,8 +90,14 @@ sealed class AudioTrack : IDisposable
         live.Flush();  // so the live transcriber sees it now, not when a buffer fills
     }
 
-    /// <summary>Stops, pads to the end of the recording and encodes to .m4a. Returns the final file.</summary>
-    public string Stop()
+    /// <summary>Stops, pads to the end of the recording and encodes to .m4a. Returns what is wrong, or null.</summary>
+    public string? Stop()
+    {
+        Close();
+        return Error != null ? $"microphone: {Error.Message}" : Bytes == 0 ? "microphone: no audio was received" : null;
+    }
+
+    string Close()
     {
         capture.StopRecording();
         lock (gate)

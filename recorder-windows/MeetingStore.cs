@@ -22,6 +22,18 @@ static class MeetingStore
         return Directory.Exists(path) ? path : null;
     }
 
+    /// <summary>Makes the folder for a recording that starts now.</summary>
+    public static string NewFolder(string root, DateTime now)
+    {
+        var folder = Path.Combine(root, now.ToString("yyyy-MM-dd_HHmm"));
+        Directory.CreateDirectory(folder);
+        return folder;
+    }
+
+    public static DateTime StartedAt(string id, string folder) =>
+        DateTime.TryParseExact(id, "yyyy-MM-dd_HHmm", CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsed)
+            ? parsed : Directory.GetCreationTime(folder);
+
     public static List<Dictionary<string, object?>> List()
     {
         if (!Directory.Exists(Preferences.MeetingsRoot)) return new();
@@ -63,8 +75,7 @@ static class MeetingStore
             segments != null ? (segments.Any(x => !string.IsNullOrEmpty(x.GetProperty("failed").GetString())) ? "failed" : "done") :
             File.Exists(Path.Combine(folder, "transcribe.log")) ? "failed" : "none";
         var preview = segments?.Select(x => x.GetProperty("text").GetString()).FirstOrDefault(x => !string.IsNullOrEmpty(x)) ?? "";
-        var started = DateTime.TryParseExact(id, "yyyy-MM-dd_HHmm", CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsed)
-            ? parsed : Directory.GetCreationTime(folder);
+        var started = StartedAt(id, folder);
         var summary = ReadJson(folder, "summary.json");
         return new()
         {

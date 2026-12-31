@@ -37,6 +37,14 @@ jobs:
         shell: pwsh
         run: if (-not (Test-Path recorder-windows/publish/ui/index.html)) { throw "ui/index.html missing from the build" }
 
+      - name: Self-test of the recordings (folders and audio tracks, with a made-up sound device)
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $test = Start-Process recorder-windows/publish/AnyMeet.exe -ArgumentList "--self-test", "report.txt" -PassThru -Wait
+          Get-Content report.txt
+          exit $test.ExitCode
+
       - uses: actions/upload-artifact@v4
         with:
           name: AnyMeet-windows-x64
