@@ -71,12 +71,15 @@ enum Updater {
         guard Bundle(url: staged)?.bundleIdentifier == Bundle.main.bundleIdentifier
         else { throw UpdateError("the download is not AnyMeet") }
 
+        // open -n: for a moment macOS still counts the app that just ended as running, and a plain
+        // open then calls that one (error -600) instead of starting the new version.
         let helper = Process()
         helper.executableURL = URL(filePath: "/bin/zsh")
         helper.arguments = ["-c", """
             while kill -0 \(ProcessInfo.processInfo.processIdentifier) 2>/dev/null; do sleep 0.2; done
             rm -rf "$2" && ditto "$1" "$2" && xattr -dr com.apple.quarantine "$2"
-            open "$2"; rm -rf "$3"
+            for i in 1 2 3 4 5; do open -n "$2" && break; sleep 1; done
+            rm -rf "$3"
             """, "zsh", staged.path, target.path, work.path]
         try helper.run()
     }
