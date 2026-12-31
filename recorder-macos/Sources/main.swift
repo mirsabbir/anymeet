@@ -89,15 +89,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Quitting while a backup or download runs: asked first, since it stops it. A logout,
     /// restart or shutdown isn't held up; the job stops either way and goes on at the next launch.
+    /// A recording is finished first.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let jobs = CloudJobs.running()
-        guard !jobs.isEmpty, !SelfTest.enabled else { return .terminateNow }
-        let reason = NSAppleEventManager.shared().currentAppleEvent?.attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason))?.enumCodeValue
-        let systemQuit = [kAELogOut, kAEReallyLogOut, kAEShowRestartDialog, kAERestart, kAEShowShutdownDialog, kAEShutDown]
-            .map { AEEventID($0) }.contains(reason ?? 0)
-        if !systemQuit && !Self.confirmQuit(jobs) { return .terminateCancel }
-        CloudJobs.stopAll()
-        return .terminateNow
+        if !jobs.isEmpty && !SelfTest.enabled {
+            let reason = NSAppleEventManager.shared().currentAppleEvent?.attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason))?.enumCodeValue
+            let systemQuit = [kAELogOut, kAEReallyLogOut, kAEShowRestartDialog, kAERestart, kAEShowShutdownDialog, kAEShutDown]
+                .map { AEEventID($0) }.contains(reason ?? 0)
+            if !systemQuit && !Self.confirmQuit(jobs) { return .terminateCancel }
+            CloudJobs.stopAll()
+        }
+        guard case .recording = state else { return .terminateNow }
+        Task { @MainActor in
+            await stop(transcribe: false)  // or the audio files stay open and lose their end
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 
     private static func confirmQuit(_ jobs: [(folder: URL, job: [String: Any])]) -> Bool {
