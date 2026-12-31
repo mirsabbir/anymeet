@@ -16,12 +16,15 @@ sealed class TrayApp : ApplicationContext
     readonly System.Windows.Forms.Timer ticker = new() { Interval = 1000 };
     readonly Icon idleIcon = Dot(Color.FromArgb(0x16, 0x18, 0x1D), ring: true);
     readonly Icon recordingIcon = Dot(Color.FromArgb(0xE5, 0x48, 0x4D), ring: false);
+    readonly Icon problemIcon = Warning(Color.FromArgb(0xF5, 0x9E, 0x0B));
     readonly Icon busyIcon = Dot(Color.FromArgb(0x43, 0x38, 0xCA), ring: true);
     State state_ = State.Idle;
     DateTime startedAt;
     string? folder;
     bool liveRun;  // the transcription mode captured when this recording started
     string lastMessage_ = "Ready";
+    List<string> problems = new();  // what isn't being recorded right now
+    string loss = "";  // what the last recording misses; stays in front of every later message until the next one starts
 
     /// <summary>Set at startup so the Meetings window can start and stop recordings too.</summary>
     public static TrayApp? Current { get; private set; }
@@ -50,7 +53,7 @@ sealed class TrayApp : ApplicationContext
         tray.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) Toggle(); };
         tray.ContextMenuStrip = new ContextMenuStrip();
         tray.ContextMenuStrip.Opening += (_, _) => BuildMenu();
-        ticker.Tick += (_, _) => Render();
+        ticker.Tick += (_, _) => Tick();
         TranscriptionRunner.MeetingsChanged += () => { Render(); WebWindow.Emit("meetingsChanged"); };
         Render();
         CloudJobs.AtLaunch();
@@ -65,28 +68,49 @@ sealed class TrayApp : ApplicationContext
     public async Task StartAsync()
     {
         if (state != State.Idle) return;  // the tray and the window can both ask
-        folder = Path.Combine(Preferences.MeetingsRoot, DateTime.Now.ToString("yyyy-MM-dd_HHmm"));
+        folder = null;
         state = State.Starting;
         Render();
         try
         {
             var live = Preferences.TranscribeMode == "live";
-            await Task.Run(() => capture.Start(folder, live));
+            var meeting = folder = MeetingStore.NewFolder(Preferences.MeetingsRoot, DateTime.Now);
+            await Task.Run(() => capture.Start(meeting, live));
+            loss = "";
             startedAt = DateTime.Now;
             state = State.Recording;
             lastMessage = "Recording";
             ticker.Start();
-            var meeting = folder;
             liveRun = live && TranscriptionRunner.Start(meeting, live: true, completion: ok => TranscriptFinished(ok, meeting));
             if (live && !liveRun) lastMessage = "Recording · ⚠️ Can't transcribe live (is uv installed?)";
         }
         catch (Exception e)
         {
             await capture.StopAsync();
+            if (folder != null && !Directory.EnumerateFileSystemEntries(folder).Any()) { Directory.Delete(folder); folder = null; }
             state = State.Idle;
             lastMessage = $"⚠️ Couldn't start: {e.Message}";
             tray.ShowBalloonTip(5000, "Couldn't start recording", e.Message, ToolTipIcon.Error);
         }
+        Render();
+    }
+
+    /// <summary>Every second while recording: the timer, and a warning as soon as something isn't being recorded.</summary>
+    void Tick()
+    {
+        var now = capture.Problems();
+        if (now.Count > 0)
+        {
+            var warning = $"⚠️ Problem: {string.Join("; ", now)}. Stop and start again.";
+            if (lastMessage != warning) lastMessage = warning;
+            if (now.Count > problems.Count)
+            {
+                tray.ShowBalloonTip(10_000, "Recording problem", warning, ToolTipIcon.Warning);
+                WebWindow.ShowMeetings();  // Windows can keep the tray icon out of sight
+            }
+        }
+        else if (problems.Count > 0) lastMessage = "Recording";
+        problems = now;
         Render();
     }
 
@@ -100,30 +124,25 @@ sealed class TrayApp : ApplicationContext
         state = State.Stopping;
         ticker.Stop();
         Render();
-        var problems = await capture.StopAsync();
+        var missing = await capture.StopAsync();
+        problems = new();
+        loss = missing.Count > 0 ? "⚠️ " + string.Join("; ", missing) : "";
         state = State.Idle;
         var name = Path.GetFileName(folder!);
         TranscriptionRunner.RaiseMeetingsChanged();
-        if (problems.Count > 0)
-        {
-            lastMessage = "⚠️ " + string.Join("; ", problems);
-            tray.ShowBalloonTip(8000, "Recording problem", lastMessage, ToolTipIcon.Warning);
-        }
-        else
-        {
-            lastMessage = $"Saved {name}";
-        }
+        lastMessage = loss != "" ? loss : $"Saved {name}";
+        if (loss != "") tray.ShowBalloonTip(10_000, "Recording problem", loss, ToolTipIcon.Warning);
         if (liveRun)
         {
             File.Create(Path.Combine(folder!, "live", "done")).Dispose();  // files are closed: the live run can finish
             liveRun = false;
-            lastMessage = "Finishing the live transcript";
+            Say("Finishing the live transcript");
         }
         else if (transcribe && Preferences.TranscribeMode == "after")
         {
             var meeting = folder!;
             var started = TranscriptionRunner.Start(meeting, completion: ok => TranscriptFinished(ok, meeting));
-            lastMessage = started ? $"Transcribing {name}" : "⚠️ Couldn't start the transcriber (is uv installed?)";
+            Say(started ? $"Transcribing {name}" : "⚠️ Couldn't start the transcriber (is uv installed?)");
         }
         else if (transcribe)
         {
@@ -135,20 +154,22 @@ sealed class TrayApp : ApplicationContext
     void TranscriptFinished(bool ok, string meeting)
     {
         var name = Path.GetFileName(meeting);
-        lastMessage = ok ? $"Transcript ready: {name}" : "⚠️ Transcription problem, see the meeting page";
+        Say(ok ? $"Transcript ready: {name}" : "⚠️ Transcription problem, see the meeting page");
         tray.ShowBalloonTip(5000, ok ? "Transcript ready" : "Transcription problem", name, ok ? ToolTipIcon.Info : ToolTipIcon.Warning);
         Render();
     }
+
+    void Say(string text) => lastMessage = loss != "" ? $"{loss} · {text}" : text;
 
     void Render()
     {
         tray.Icon = state switch
         {
-            State.Recording => recordingIcon,
+            State.Recording => problems.Count > 0 ? problemIcon : recordingIcon,
             State.Idle when !TranscriptionRunner.AnyRunning => idleIcon,
             _ => busyIcon,
         };
-        var text = state == State.Recording ? $"Recording {Clock(DateTime.Now - startedAt)} · click to stop" : $"AnyMeet · {lastMessage}";
+        var text = state == State.Recording && problems.Count == 0 ? $"Recording {Clock(DateTime.Now - startedAt)} · click to stop" : $"AnyMeet · {lastMessage}";
         tray.Text = text.Length > 127 ? text[..127] : text;  // Windows limit
     }
 
@@ -195,7 +216,22 @@ sealed class TrayApp : ApplicationContext
         return Icon.FromHandle(bitmap.GetHicon());
     }
 
-    static string Clock(TimeSpan t) => t.TotalHours >= 1 ? $"{(int)t.TotalHours}:{t.Minutes:00}:{t.Seconds:00}" : $"{t.Minutes:00}:{t.Seconds:00}";
+    /// <summary>A 32×32 tray icon: a triangle with an exclamation mark.</summary>
+    static Icon Warning(Color color)
+    {
+        using var bitmap = new Bitmap(32, 32);
+        using (var g = Graphics.FromImage(bitmap))
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using var brush = new SolidBrush(color);
+            g.FillPolygon(brush, new[] { new Point(16, 1), new Point(31, 30), new Point(1, 30) });
+            g.FillRectangle(Brushes.Black, 14, 10, 4, 11);
+            g.FillRectangle(Brushes.Black, 14, 23, 4, 4);
+        }
+        return Icon.FromHandle(bitmap.GetHicon());
+    }
+
+    public static string Clock(TimeSpan t) => t.TotalHours >= 1 ? $"{(int)t.TotalHours}:{t.Minutes:00}:{t.Seconds:00}" : $"{t.Minutes:00}:{t.Seconds:00}";
 
     protected override void Dispose(bool disposing)
     {

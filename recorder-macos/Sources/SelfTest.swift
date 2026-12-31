@@ -1,4 +1,7 @@
 import AppKit
+import AVFoundation
+import CoreAudio
+import CryptoKit
 import ScreenCaptureKit
 import WebKit
 
@@ -6,56 +9,82 @@ import WebKit
 protocol Capture: AnyObject {
     var onStreamError: ((Error) -> Void)? { get set }
     func start(in folder: URL, live: Bool) async throws
+    /// What isn't being recorded right now; asked every second.
+    func problems() -> [String]
     func stop() async -> [String]
     /// Report a stop that came from macOS rather than from AnyMeet (self-test only).
     func simulateSystemStop() async
     /// Stop the way the system's ⏹ in the menu bar does: no stream-delegate call (self-test only).
     func simulateMenuBarStop() async
+    /// Make the microphone fail while recording (self-test only).
+    func breakMicrophone(_ fault: MicFault) async
 }
 
-extension Recorder: Capture {}
+/// `writer`: its file can't be written any more. `audio`: no more buffers arrive, like a headset that ran out.
+enum MicFault { case writer, audio }
 
-/// Writes a short spoken WAV as mic.wav, so the self-test exercises everything except
-/// screen capture (which needs a permission a test run can't grant itself).
-/// `--fake-system <wav>` also plays that WAV (16 kHz mono PCM-16) as the system audio.
+extension Recorder: Capture {
+    func breakMicrophone(_ fault: MicFault) async {
+        guard fault == .audio else { return breakMicrophoneFile() }
+        // Go over to a second microphone, then take that one away.
+        var device = AudioObjectID(0)
+        let uid = "anymeet-selftest-microphone"
+        let description: [String: Any] = [
+            kAudioAggregateDeviceNameKey: "AnyMeet self-test", kAudioAggregateDeviceUIDKey: uid,
+            kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: AVCaptureDevice.default(for: .audio)?.uniqueID ?? ""]]]
+        AudioHardwareCreateAggregateDevice(description as CFDictionary, &device)
+        try? await Task.sleep(for: .seconds(1))
+        useMicrophone(uid)
+        try? await Task.sleep(for: .seconds(2))
+        AudioHardwareDestroyAggregateDevice(device)
+    }
+}
+
+/// Feeds a short spoken clip to the microphone's AudioFileWriter, and silence (or `--fake-system <wav>`)
+/// to the system audio's, at the pace ScreenCaptureKit does. So the self-test covers everything except
+/// screen capture, which needs a permission a test run can't grant itself.
 final class FakeCapture: Capture {
     var onStreamError: ((Error) -> Void)?
-    private var folder: URL?
+    private var writers: [AudioFileWriter] = []  // microphone, system audio
     private var feeders: [Task<Void, Never>] = []
+    private var started = SuspendingClock.now
     private let speech = FileManager.default.temporaryDirectory.appending(path: "anymeet-selftest-speech.wav")
     static let systemClip: URL? = CommandLine.arguments.firstIndex(of: "--fake-system")
         .flatMap { $0 + 1 < CommandLine.arguments.count ? URL(filePath: CommandLine.arguments[$0 + 1]) : nil }
 
     func start(in folder: URL, live: Bool) async throws {
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        self.folder = folder
         let say = Process()
         say.executableURL = URL(filePath: "/usr/bin/say")
         say.arguments = ["--file-format=WAVE", "--data-format=LEI16@16000", "-o", speech.path,
                          "Hello, this is an AnyMeet self test. We deploy the API next quarter."]
         try say.run()
         say.waitUntilExit()
-        guard live else { return }
-        feeders = [Self.feed(speech, to: folder.appending(path: "live/mic.wav"))]
-        if let clip = Self.systemClip { feeders.append(Self.feed(clip, to: folder.appending(path: "live/system.wav"))) }
+        for (name, clip) in [("mic", speech), ("system", Self.systemClip)] {
+            writers.append(AudioFileWriter(url: folder.appending(path: "\(name).m4a"), live: live ? folder.appending(path: "live/\(name).wav") : nil))
+            feeders.append(feed(clip, to: writers.last!))
+        }
+        started = .now
     }
 
-    /// Writes a 16 kHz PCM-16 WAV to `target` at real-time pace, then keeps adding silence,
-    /// like a microphone in a quiet room, until the recording stops.
-    private static func feed(_ source: URL, to target: URL) -> Task<Void, Never> {
-        let audio = (try? Data(contentsOf: source)) ?? Data()
+    func problems() -> [String] { writers.compactMap { $0.problem(since: started) } }
+
+    /// Sends the clip in real time, then silence, like a microphone in a quiet room, until the recording stops.
+    private func feed(_ clip: URL?, to writer: AudioFileWriter) -> Task<Void, Never> {
+        let clock = CMClockGetHostTimeClock(), start = clock.time
         return Task.detached {
-            try? FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            FileManager.default.createFile(atPath: target.path, contents: nil)
-            guard let out = try? FileHandle(forWritingTo: target) else { return }
-            defer { try? out.close() }
-            let step = 6_400  // 0.2 s
-            var offset = 0
+            let audio = clip.flatMap(AVAudioPCMBuffer.reading)
+            let format = audio?.format ?? AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
+            let step = Int(format.sampleRate / 10)
+            var sent = 0
             while !Task.isCancelled {
-                let piece = offset < audio.count ? audio[offset..<min(offset + step, audio.count)] : Data(count: step)
-                out.write(piece)
-                offset += step
-                try? await Task.sleep(for: .milliseconds(200))
+                while Double(sent) / format.sampleRate < (clock.time - start).seconds {
+                    let time = start + CMTime(value: CMTimeValue(sent), timescale: CMTimeScale(format.sampleRate))
+                    let piece = AVAudioPCMBuffer.silence(format, frames: step)
+                    if let audio { piece.copy(audio, from: sent) }
+                    if let buffer = piece.sampleBuffer(at: time) { writer.append(buffer) }
+                    sent += step
+                }
+                try? await Task.sleep(for: .milliseconds(50))
             }
         }
     }
@@ -69,14 +98,40 @@ final class FakeCapture: Capture {
         onStreamError?(RecorderError.stoppedFromMenuBar)
     }
 
+    func breakMicrophone(_ fault: MicFault) async {
+        guard let mic = writers.first else { return }
+        switch fault {
+        case .writer: mic.breakForTest()
+        case .audio: feeders.first?.cancel()
+        }
+    }
+
     func stop() async -> [String] {
-        guard let folder else { return ["no folder"] }
+        let length = started.duration(to: .now).seconds
         for feeder in feeders { feeder.cancel(); await feeder.value }
-        do {
-            try FileManager.default.copyItem(at: speech, to: folder.appending(path: "mic.wav"))
-            if let clip = Self.systemClip { try FileManager.default.copyItem(at: clip, to: folder.appending(path: "system.wav")) }
-        } catch { return ["\(error)"] }
-        return []
+        var problems: [String] = []
+        for writer in writers {
+            if let problem = await writer.finish(length: length) { problems.append(problem) }
+        }
+        (writers, feeders) = ([], [])
+        return problems
+    }
+}
+
+private extension AVAudioPCMBuffer {
+    static func reading(_ url: URL) -> AVAudioPCMBuffer? {
+        guard let file = try? AVAudioFile(forReading: url),
+              let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)),
+              (try? file.read(into: buffer)) != nil else { return nil }
+        return buffer
+    }
+
+    /// Fills this buffer with `source`'s samples from `offset` on; what lies past its end stays as it is.
+    func copy(_ source: AVAudioPCMBuffer, from offset: Int) {
+        guard let to = floatChannelData, let from = source.floatChannelData else { return }
+        for i in 0..<max(0, min(Int(frameLength), Int(source.frameLength) - offset)) {
+            for c in 0..<Int(format.channelCount) { to[c][i] = from[c][offset + i] }
+        }
     }
 }
 
@@ -84,6 +139,10 @@ final class FakeCapture: Capture {
 /// recording, the transcriber, the menu-bar icon and the Settings window, checks each
 /// step, writes a JSON report and exits 0 (all passed) or 1. Uses the clipboard and
 /// restores it afterwards. Removes the meeting folder it creates.
+///
+/// `--recording-test` runs only the checks of the recordings themselves (recordingTest): no
+/// transcriber, clipboard or window focus needed, so it also runs in CI. Without `--fake-capture`
+/// it records the real screen, microphone and system audio.
 ///
 /// `--download-test <model id>` runs only the model download instead: it picks the model in
 /// Settings the way a user does and follows the progress to the end. Start it with HF_HOME
@@ -113,6 +172,10 @@ enum SelfTest {
             await downloadTest(CommandLine.arguments[i + 1], check)
             finish(checks, report)
         }
+        if CommandLine.arguments.contains("--recording-test") {
+            await recordingTest(app, check, wait)
+            finish(checks, report)
+        }
         if CommandLine.arguments.contains("--speakers-test") {
             await speakersRecordingTest(app, report: report, check, wait)
             finish(checks, report)
@@ -135,7 +198,7 @@ enum SelfTest {
         look = app.menuBarLook()
         check("recording started from the menu-bar icon", started, app.recording["message"] as? String ?? "")
         check("recording: red bubble with a timer", look.icon == "bubble" && look.red && look.title.contains(":"), "\(look)")
-        try? await Task.sleep(for: .seconds(2))
+        try? await Task.sleep(for: .seconds(6))  // the spoken clip plays in real time
         let folder = app.currentFolder
 
         // 3. Stop from the menu-bar icon; the icon must leave the recording look.
@@ -297,7 +360,226 @@ enum SelfTest {
         if let saved { pasteboard.setString(saved, forType: .string) }
 
         await speakersTest(check)
+        await recordingTest(app, check, wait)
         finish(checks, report)
+    }
+
+    /// 9. The recordings themselves: every Start gets its own folder, the files are as long as the
+    ///    recording, and audio that isn't being recorded shows while recording, not after.
+    private static func recordingTest(_ app: AppDelegate, _ check: (String, Bool, String) -> Void,
+                                      _ wait: (Double, () -> Bool) async -> Bool) async {
+        await writerTest(check)
+        let made = FileManager.default.temporaryDirectory
+        for (id, expected) in [("2026-12-31_1404", "2026-12-31T14:04:00"), ("2026-12-31_1404_2", "2026-12-31T14:04:00"), ("2026-12-31_1404_12", "2026-12-31T14:04:00")] {
+            let got = MeetingStore.startedAt(id: id, folder: made)
+            check("started at: \(id)", got == expected, got)
+        }
+        let created = (try? made.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
+        let other = MeetingStore.startedAt(id: "Team lunch", folder: made)
+        check("started at: a folder with another name uses its creation date", other == created.formatted(.verbatim("\(year: .defaultDigits)-\(month: .twoDigits)-\(day: .twoDigits)T\(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits)", timeZone: .current, calendar: .current)), other)
+
+        let savedMode = UserDefaults.standard.string(forKey: "transcribeMode"), savedBackup = Preferences.autoBackup
+        Preferences.transcribeMode = "off"
+        Preferences.autoBackup = false  // test recordings stay on this Mac
+        defer {
+            if let savedMode { Preferences.transcribeMode = savedMode } else { UserDefaults.standard.removeObject(forKey: "transcribeMode") }
+            Preferences.autoBackup = savedBackup
+        }
+        func message() -> String { app.recording["message"] as? String ?? "" }
+        func start() async -> URL? {
+            app.simulateStatusItemClick()
+            return await wait(15, { app.isRecording }) ? app.currentFolder : nil
+        }
+        func stop() async {
+            app.simulateStatusItemClick()
+            _ = await wait(30, { app.recording["state"] as? String == "idle" })
+        }
+
+        // Start, Stop, Start within one clock minute, keeping the first folder.
+        let seconds = fakeCapture ? 7.0 : 32.0
+        let second = Calendar.current.component(.second, from: Date())
+        if Double(second) + seconds > 52 { try? await Task.sleep(for: .seconds(61 - second)) }  // both starts in one minute
+        var folders: [URL] = [], before = ""
+        for n in ["first", "second"] {
+            guard let folder = await start() else { check("same minute: \(n) recording started", false, message()); continue }
+            let began = Date()
+            var warnings = Set<String>()
+            while Date().timeIntervalSince(began) < (n == "first" ? seconds : seconds + 4) {
+                if message().contains("⚠️") { warnings.insert(message()) }
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+            let length = Date().timeIntervalSince(began)
+            await stop()
+            check("same minute: no warning during the \(n) recording", warnings.isEmpty, warnings.joined(separator: "; "))
+            check("same minute: \(n) recording saved", message() == "Saved \(folder.lastPathComponent)", message())
+            for file in ["mic.m4a", "system.m4a"] + (fakeCapture ? [] : ["display-1.mp4"]) {
+                let saved = await AudioFileWriter.seconds(of: folder.appending(path: file))
+                check("same minute: \(n) \(file) is as long as the recording", abs(saved - length) < 2, String(format: "%.1f of %.1f s", saved, length))
+            }
+            folders.append(folder)
+            if n == "first" { before = fingerprint(folder) }
+        }
+        if folders.count == 2 {
+            let names = folders.map(\.lastPathComponent)
+            check("same minute: the second recording has its own folder", names[1] == names[0] + "_2", names.joined(separator: ", "))
+            check("same minute: the first recording is unchanged", fingerprint(folders[0]) == before, "")
+        }
+        for folder in Set(folders) { try? FileManager.default.removeItem(at: folder) }
+
+        // A double click is one Start, not two recordings on top of each other.
+        func meetings() -> Set<String> { Set((try? FileManager.default.contentsOfDirectory(atPath: Preferences.meetingsRoot.path)) ?? []) }
+        let known = meetings()
+        app.simulateStatusItemClick()
+        app.simulateStatusItemClick()
+        if await wait(15, { app.isRecording }), let folder = app.currentFolder {
+            try? await Task.sleep(for: .seconds(6))
+            await stop()
+            let new = meetings().subtracting(known), saved = await AudioFileWriter.seconds(of: folder.appending(path: "mic.m4a"))
+            check("double click: one recording, saved", new.count == 1 && saved > 5 && message().hasPrefix("Saved"), String(format: "%.1f s · ", saved) + "\(new.sorted()) · " + message())
+            for name in new { try? FileManager.default.removeItem(at: Preferences.meetingsRoot.appending(path: name)) }
+        } else {
+            check("double click: recording started", false, message())
+        }
+
+        // The microphone fails while recording: the menu bar, the window and a notification say so within 10 s.
+        for (fault, name) in [(MicFault.writer, "file can't be written"), (.audio, "audio stops")] {
+            guard let folder = await start() else { check("microphone \(name): recording started", false, message()); continue }
+            WebWindows.shared.window("meetings")?.0.close()
+            try? await Task.sleep(for: .seconds(4))
+            app.lastNotification = ""
+            let broke = Date()
+            await app.breakMicrophone(fault)
+            if fault == .audio && !fakeCapture {
+                // The recorder goes back to the microphone by itself; the rest of the audio must be there.
+                try? await Task.sleep(for: .seconds(12))
+                let length = Date().timeIntervalSince(broke) + 4
+                await stop()
+                let saved = await AudioFileWriter.seconds(of: folder.appending(path: "mic.m4a"))
+                check("microphone \(name): recorded again by itself", abs(saved - length) < 2 && message().hasPrefix("Saved"), String(format: "%.1f of %.1f s · ", saved, length) + message())
+            } else {
+                let shown = await wait(15, { app.menuBarLook().icon != "bubble" && message().hasPrefix("⚠️") })
+                let hidden = !app.iconVisible, opened = WebWindows.shared.window("meetings") != nil
+                let took = Date().timeIntervalSince(broke)
+                check("microphone \(name): shown within 10 s", shown && took <= 10, String(format: "%.1f s · ", took) + message())
+                check("microphone \(name): menu-bar icon changed, timer still running", app.menuBarLook().icon == "exclamationmark.triangle.fill" && app.menuBarLook().title.contains(":"), "\(app.menuBarLook())")
+                check("microphone \(name): notification sent", app.lastNotification.contains("microphone"), app.lastNotification)
+                check("microphone \(name): the window opens when the icon is hidden", opened || !hidden, "icon hidden: \(hidden), window opened: \(opened)")
+                WebWindows.shared.showMeetings()
+                try? await Task.sleep(for: .seconds(2))
+                let page = (try? await WebWindows.shared.window("meetings")?.1.evaluateJavaScript("document.querySelector('.rec-problem')?.innerText ?? ''")) as? String ?? ""
+                check("microphone \(name): the window says so", page.contains("microphone"), page)
+                try? await Task.sleep(for: .seconds(max(0, 12 - Date().timeIntervalSince(broke))))  // clearly shorter than the rest
+                await stop()
+                check("microphone \(name): after Stop it says what is missing", message().hasPrefix("⚠️") && message().contains("microphone: only"), message())
+                check("microphone \(name): icon back to normal after Stop", app.menuBarLook().icon == "bubble" && !app.menuBarLook().red, "\(app.menuBarLook())")
+            }
+            WebWindows.shared.window("meetings")?.0.close()
+            try? FileManager.default.removeItem(at: folder)
+        }
+        if let folder = await start() {
+            check("a new recording starts without the old warning", app.menuBarLook().icon == "bubble" && message() == "Recording", message())
+            await stop()
+            try? FileManager.default.removeItem(at: folder)
+        }
+    }
+
+    /// AudioFileWriter with synthetic audio, in a temporary folder.
+    private static func writerTest(_ check: (String, Bool, String) -> Void) async {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "anymeet-selftest-writer")
+        try? FileManager.default.removeItem(at: folder)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let mic = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
+        /// 0.1 s of a 440 Hz tone for each moment in `times` (tenths of a second).
+        func write(_ times: some Sequence<Int>, _ format: AVAudioFormat, to writer: AudioFileWriter) {
+            for t in times {
+                let piece = AVAudioPCMBuffer.silence(format, frames: Int(format.sampleRate / 10))
+                for i in 0..<Int(piece.frameLength) { piece.floatChannelData![0][i] = 0.3 * sinf(Float(i) * 2 * .pi * 440 / Float(format.sampleRate)) }
+                if let buffer = piece.sampleBuffer(at: CMTime(value: CMTimeValue(1_000 + t), timescale: 10)) { writer.append(buffer) }
+            }
+        }
+        func result(_ writer: AudioFileWriter, _ seconds: Double) async -> (Bool, String) {
+            let problem = await writer.finish(length: seconds)
+            let saved = await AudioFileWriter.seconds(of: writer.url)
+            return (writer.error == nil && abs(saved - seconds) < 0.3, String(format: "%.2f of %.0f s ", saved, seconds) + (problem ?? ""))
+        }
+        /// The loudest sample between two moments of a file.
+        func peak(_ url: URL, _ from: Double, _ to: Double) -> Float {
+            guard let file = try? AVAudioFile(forReading: url), let audio = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)),
+                  (try? file.read(into: audio)) != nil, let samples = audio.floatChannelData?[0] else { return -1 }
+            let rate = file.processingFormat.sampleRate
+            return (Int(from * rate)..<min(Int(to * rate), Int(audio.frameLength))).reduce(0) { max($0, abs(samples[$1])) }
+        }
+
+        let normal = AudioFileWriter(url: folder.appending(path: "normal.m4a"))
+        write(0..<200, mic, to: normal)
+        var (ok, detail) = await result(normal, 20)
+        check("writer: 20 s of audio make a 20 s file", ok, detail)
+
+        let before = fingerprint(folder)
+        let second = AudioFileWriter(url: normal.url)
+        write(0..<1, mic, to: second)
+        try? await Task.sleep(for: .milliseconds(300))
+        check("writer: an existing file is reported with the first buffer", second.error != nil, second.error?.localizedDescription ?? "no error")
+        write(1..<50, mic, to: second)
+        await second.finish()
+        check("writer: an existing file is left as it is", fingerprint(folder) == before, "")
+
+        let gap = AudioFileWriter(url: folder.appending(path: "gap.m4a"))
+        write(Array(0..<80) + Array(150..<200), mic, to: gap)
+        (ok, detail) = await result(gap, 20)
+        check("writer: 7 s without audio stay 7 s, so the tracks stay in step", ok, detail)
+        check("writer: the silence is where the audio was missing", peak(gap.url, 6, 7.8) > 0.2 && peak(gap.url, 8.2, 14.8) < 0.01 && peak(gap.url, 15.2, 19) > 0.2, "")
+        check("writer: audio missing in the middle is reported after Stop", detail.contains("only 00:13 of 00:20"), detail)
+
+        let late = AudioFileWriter(url: folder.appending(path: "late.m4a"), start: CMTime(value: 1_000, timescale: 10))
+        write(30..<200, mic, to: late)
+        (ok, detail) = await result(late, 20)
+        check("writer: a microphone that starts 3 s late stays 3 s late", ok && peak(late.url, 0, 2.8) < 0.01 && peak(late.url, 3.2, 19) > 0.2, detail)
+
+        let other = AudioFileWriter(url: folder.appending(path: "other.m4a"))
+        write(0..<100, mic, to: other)
+        write(100..<200, AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1)!, to: other)
+        (ok, detail) = await result(other, 20)
+        check("writer: another microphone's format half way is recorded too", ok && peak(other.url, 11, 19) > 0.2, detail)
+
+        for (rate, channels) in [(96_000.0, 1), (192_000, 2), (48_000, 8)] {  // studio interfaces
+            let layout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | UInt32(channels))!
+            let format = channels > 2 ? AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, interleaved: false, channelLayout: layout)
+                                      : AVAudioFormat(standardFormatWithSampleRate: rate, channels: AVAudioChannelCount(channels))!
+            let studio = AudioFileWriter(url: folder.appending(path: "studio-\(Int(rate))-\(channels).m4a"))
+            write(0..<100, format, to: studio)
+            (ok, detail) = await result(studio, 10)
+            check("writer: \(Int(rate / 1000)) kHz, \(channels) channels are recorded", ok && peak(studio.url, 1, 9) > 0.2, detail)
+        }
+
+        // What a crash or a full disk leaves behind: the file as it is while still being written.
+        let open = AudioFileWriter(url: folder.appending(path: "open.m4a")), cut = folder.appending(path: "cut.m4a")
+        write(0..<400, mic, to: open)
+        try? await Task.sleep(for: .seconds(1))
+        try? FileManager.default.copyItem(at: open.url, to: cut)
+        let kept = await AudioFileWriter.seconds(of: cut)
+        check("writer: a file that was never closed keeps its audio, but for the last seconds", kept >= 25, String(format: "%.1f of 40 s", kept))
+        await open.finish()
+
+        let failed = AudioFileWriter(url: folder.appending(path: "failed.m4a"))
+        write(0..<300, mic, to: failed)
+        failed.breakForTest()
+        write(300..<400, mic, to: failed)
+        await failed.finish()
+        let rest = await AudioFileWriter.seconds(of: failed.url)
+        check("writer: when writing fails, what was recorded before stays playable", failed.error != nil && rest >= 15, String(format: "%.1f of 30 s, ", rest) + (failed.error?.localizedDescription ?? "no error"))
+    }
+
+    /// Name, modification date and contents of every file in a folder.
+    private static func fingerprint(_ folder: URL) -> String {
+        let names = ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).sorted()
+        return names.map { name in
+            let url = folder.appending(path: name)
+            let changed = (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+            let hash = (try? Data(contentsOf: url)).map { SHA256.hash(data: $0).description } ?? ""
+            return "\(name) \(changed) \(hash)"
+        }.joined(separator: "\n")
     }
 
     /// `--speakers-test --fake-capture --fake-system <wav>`: records the WAV as system audio, once
@@ -317,7 +599,7 @@ enum SelfTest {
             guard await wait(10, { app.isRecording }), let folder = app.currentFolder else {
                 check("speakers \(mode): recording started", false, ""); continue
             }
-            try? await Task.sleep(for: .seconds(mode == "live" ? clipSeconds + 3 : 2))  // live: the clip plays in real time
+            try? await Task.sleep(for: .seconds(clipSeconds + 3))  // the clip plays in real time
             app.simulateStatusItemClick()
             _ = await wait(30, { app.recording["state"] as? String == "idle" })
             let started = Date()
@@ -408,7 +690,7 @@ enum SelfTest {
     private static func cloudTest(copying source: URL, shots: URL, _ check: (String, Bool, String) -> Void,
                                   _ wait: (Double, () -> Bool) async -> Bool) async {
         guard Preferences.cloudReady else { return check("cloud: set up in Settings", false, "no server address or token") }
-        let id = "2000-01-01_0000"
+        let id = "2000-01-01_0000_2"  // a second recording in one minute: its _2 must survive the round trip
         let folder = Preferences.meetingsRoot.appending(path: id)
         try? FileManager.default.removeItem(at: folder)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

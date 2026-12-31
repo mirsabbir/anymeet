@@ -1,4 +1,6 @@
+using System.ComponentModel;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using NAudio.Wave;
 using Windows.Storage;
@@ -22,6 +24,32 @@ static class MeetingStore
         return Directory.Exists(path) ? path : null;
     }
 
+    /// <summary>
+    /// Makes the folder for a recording that starts now. It is always a new one: a second recording
+    /// in the same minute gets _2, so it can't touch the first one's files.
+    /// </summary>
+    public static string NewFolder(string root, DateTime now)
+    {
+        Directory.CreateDirectory(root);
+        var name = now.ToString("yyyy-MM-dd_HHmm", CultureInfo.InvariantCulture);
+        for (int n = 1; ; n++)
+        {
+            var folder = Path.Combine(root, n == 1 ? name : $"{name}_{n}");
+            if (CreateDirectoryW(folder, IntPtr.Zero)) return folder;
+            var error = Marshal.GetLastPInvokeError();
+            if (error != 183) throw new Win32Exception(error);  // 183: it exists already
+        }
+    }
+
+    // Directory.CreateDirectory is also happy with a folder that exists; this one says so.
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CreateDirectoryW(string path, IntPtr security);
+
+    /// <summary>When a meeting started: the first 15 characters of its name, without the _2 of NewFolder.</summary>
+    public static DateTime StartedAt(string id, string folder) =>
+        DateTime.TryParseExact(id[..Math.Min(15, id.Length)], "yyyy-MM-dd_HHmm", CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsed)
+            ? parsed : Directory.GetCreationTime(folder);
+
     public static List<Dictionary<string, object?>> List()
     {
         if (!Directory.Exists(Preferences.MeetingsRoot)) return new();
@@ -29,6 +57,7 @@ static class MeetingStore
             .Where(d => !Path.GetFileName(d).StartsWith('.'))
             .Select(d => Summary(Path.GetFileName(d), d))
             .OrderByDescending(m => (string)m["startedAt"]!)
+            .ThenByDescending(m => (string)m["id"]!, StringComparer.Ordinal)  // started in the same minute: _2 is the newer one
             .ToList();
     }
 
@@ -63,8 +92,7 @@ static class MeetingStore
             segments != null ? (segments.Any(x => !string.IsNullOrEmpty(x.GetProperty("failed").GetString())) ? "failed" : "done") :
             File.Exists(Path.Combine(folder, "transcribe.log")) ? "failed" : "none";
         var preview = segments?.Select(x => x.GetProperty("text").GetString()).FirstOrDefault(x => !string.IsNullOrEmpty(x)) ?? "";
-        var started = DateTime.TryParseExact(id, "yyyy-MM-dd_HHmm", CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsed)
-            ? parsed : Directory.GetCreationTime(folder);
+        var started = StartedAt(id, folder);
         var summary = ReadJson(folder, "summary.json");
         return new()
         {
@@ -118,6 +146,17 @@ static class MeetingStore
             return (reader.TotalTime, reader.WaveFormat);
         }
         catch { return null; }
+    }
+
+    /// <summary>Playable seconds in an audio file; 0 when it can't be read.</summary>
+    public static double Seconds(string path)
+    {
+        try
+        {
+            using WaveStream reader = path.EndsWith(".wav") ? new WaveFileReader(path) : new MediaFoundationReader(path);
+            return reader.TotalTime.TotalSeconds;
+        }
+        catch { return 0; }
     }
 
     static async Task<List<Dictionary<string, object?>>> Files(string folder)

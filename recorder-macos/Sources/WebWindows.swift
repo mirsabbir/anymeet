@@ -105,7 +105,9 @@ final class WebWindows: NSObject, WKScriptMessageHandlerWithReply, NSWindowDeleg
             guard AppDelegate.shared?.recording["state"] as? String == "idle" else { throw BridgeError("stop the recording first") }
             guard TranscriptionRunner.shared.running.isEmpty else { throw BridgeError("wait until the transcript is finished") }
             try await Updater.install()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { NSApp.terminate(nil) }
+            // The helper waits for this app to end, so a recording started meanwhile isn't cut short.
+            guard AppDelegate.shared?.recording["state"] as? String == "idle" else { throw BridgeError("the update is installed when you quit AnyMeet after this recording") }
+            NSApp.perform(#selector(NSApplication.terminate(_:)), with: nil, afterDelay: 0.3)
         case "deleteMeeting":
             guard let folder = MeetingStore.folder(p["id"] as? String ?? "") else { throw BridgeError("meeting not found") }
             if TranscriptionRunner.shared.running.contains(folder.path) { throw BridgeError("wait until the transcript is finished") }

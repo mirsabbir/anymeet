@@ -12,10 +12,12 @@ sealed class MeetingCapture
     readonly List<(Recorder recorder, TaskCompletionSource<string?> done)> videos = new();
     AudioTrack? mic, system;
 
-    /// <summary>`live`: also write live/mic.wav and live/system.wav as they record, for live transcription.</summary>
+    /// <summary>
+    /// Records into `folder`, which is new and empty.
+    /// `live`: also write live/mic.wav and live/system.wav as they record, for live transcription.
+    /// </summary>
     public void Start(string folder, bool live)
     {
-        Directory.CreateDirectory(folder);
         var displays = Recorder.GetDisplays();
         if (displays.Count == 0) throw new InvalidOperationException("no display found to record");
 
@@ -50,18 +52,27 @@ sealed class MeetingCapture
         system.Start();
     }
 
+    /// <summary>What isn't being recorded right now; asked every second while recording.</summary>
+    public List<string> Problems()
+    {
+        var problems = new[] { mic?.Problem, system?.Problem }.OfType<string>().ToList();
+        for (int n = 0; n < videos.Count; n++)
+        {
+            if (videos[n].done.Task.IsCompleted) problems.Add($"display {n + 1} is not being recorded ({videos[n].done.Task.Result ?? "it stopped"})");
+        }
+        return problems;
+    }
+
     /// <summary>Stops everything; returns problems worth showing (empty when all files are good).</summary>
     public async Task<List<string>> StopAsync()
     {
         var problems = new List<string>();
         foreach (var (recorder, _) in videos) recorder.Stop();
 
-        foreach (var (name, track) in new[] { ("microphone", mic), ("system audio", system) })
+        foreach (var track in new[] { mic, system })
         {
             if (track == null) continue;
-            await Task.Run(track.Stop);  // AAC encoding takes a few seconds for a long meeting
-            if (track.Error != null) problems.Add($"{name}: {track.Error.Message}");
-            if (track.Bytes == 0) problems.Add($"{name}: no audio was received");
+            if (await Task.Run(track.Stop) is string problem) problems.Add(problem);  // AAC encoding takes a few seconds for a long meeting
             track.Dispose();
         }
 

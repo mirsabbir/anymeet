@@ -20,7 +20,26 @@ enum MeetingStore {
         for id in ids where !id.hasPrefix(".") {
             if let folder = folder(id) { items.append(await summary(id: id, folder: folder)) }
         }
-        return items.sorted { ($0["startedAt"] as? String ?? "") > ($1["startedAt"] as? String ?? "") }
+        // Two meetings can start in the same minute; then the id's _2 is the newer one.
+        func order(_ item: [String: Any]) -> String { "\(item["startedAt"] ?? "") \(item["id"] ?? "")" }
+        return items.sorted { order($0) > order($1) }
+    }
+
+    /// Makes the folder for a recording that starts now. It is always a new one: a second recording
+    /// in the same minute gets _2, so it can't touch the first one's files.
+    static func newFolder(at date: Date = Date()) throws -> URL {
+        try FileManager.default.createDirectory(at: Preferences.meetingsRoot, withIntermediateDirectories: true)
+        let name = DateFormatter.folderName.string(from: date)
+        var folder = Preferences.meetingsRoot.appending(path: name), n = 1
+        while true {
+            do {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+                return folder
+            } catch CocoaError.fileWriteFileExists {
+                n += 1
+                folder = Preferences.meetingsRoot.appending(path: "\(name)_\(n)")
+            }
+        }
     }
 
     static func get(_ id: String) async -> [String: Any]? {
@@ -95,11 +114,9 @@ enum MeetingStore {
 
     private static func readTranscript(_ folder: URL) -> [String: Any]? { readJSON(folder, "transcript.json") }
 
-    private static func startedAt(id: String, folder: URL) -> String {
-        let parse = DateFormatter()
-        parse.dateFormat = "yyyy-MM-dd_HHmm"
+    static func startedAt(id: String, folder: URL) -> String {
         let created = (try? folder.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? Date()
-        let date = parse.date(from: id) ?? created
+        let date = DateFormatter.folderName.date(from: String(id.prefix(15))) ?? created  // without the _2 of newFolder
         let iso = DateFormatter()
         iso.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"  // local time, as the folder name is
         return iso.string(from: date)

@@ -29,3 +29,7 @@ jobs:
           cache-dependency-path: ui/package-lock.json
       - name: Build the UI and the macOS app
         run: recorder-macos/build.sh
+      - name: Self-test of the recordings (with a made-up microphone and system audio)
+        timeout-minutes: 6
+        run: |
+          recorder-macos/build.noindex/AnyMeet.app/Contents/MacOS/AnyMeet -meetingsRoot "$RUNNER_TEMP/meetings" --self-test "$RUNNER_TEMP/report.json" --fake-capture --recording-test

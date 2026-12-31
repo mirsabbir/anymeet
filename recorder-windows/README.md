@@ -5,7 +5,8 @@ Works like the macOS app, from an icon in the taskbar's notification area.
 - **Left click:** start or stop recording.
 - **Right click:** menu with Meetings… and Settings….
 - **What it records:** each display to its own `display-N.mp4`, the microphone to `mic.m4a`, system audio to `system.m4a`.
-- **Where:** `%USERPROFILE%\Meetings\<date_time>\`.
+- **Where:** `%USERPROFILE%\Meetings\<date_time>\`, a new folder for every recording (`_2` for a second one in the same minute).
+- **When something isn't recorded:** the tray icon turns into a warning triangle, a balloon appears and the window opens, while the recording runs. After Stop it says how much of the audio is there.
 - **UI:** the same React UI as macOS ([../ui](../ui)), here in WebView2.
 
 | Part | Library |
@@ -48,8 +49,9 @@ setx ANYMEET_TRANSCRIBER "C:\path\to\anymeet\transcriber"
 
 ## Status
 
-The app compiles on macOS and builds on Windows in GitHub Actions, but **it has not been run on a Windows computer yet.** On a first run, check that:
+The app compiles on macOS and builds on Windows in GitHub Actions, but **it has not been run on a Windows computer with a screen and sound devices yet.** GitHub Actions runs `AnyMeet.exe --self-test report.txt` there: the meeting folders, and the audio tracks with a made-up sound device. On a first run, check that:
 
 - every display produces a video
 - both audio tracks contain sound
+- unplugging the microphone while recording shows the warning
 - the Meetings and Settings windows open
