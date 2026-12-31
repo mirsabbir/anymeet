@@ -7,6 +7,9 @@ import ScreenCaptureKit
 /// Video uses SCRecordingOutput (hardware encoding, written by the system).
 /// Audio comes from one extra stream that delivers raw buffers, so system and
 /// microphone land in separate files: the transcriber labels mic as "আমি".
+///
+/// That stream records from the microphone that is the default at the start. It stays with it when
+/// another one is connected, and ends without an error when it goes away.
 final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOutputDelegate {
     var onStreamError: ((Error) -> Void)?
 
@@ -19,13 +22,14 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
     private var videoFinished = Set<ObjectIdentifier>()
     private var videoErrors: [Error] = []
     private var recordingOutputs: [(SCStream, SCRecordingOutput)] = []
+    private var started = SuspendingClock.now
     private var stopping = false  // under lock: outputs finishing now were asked to
 
+    /// Records into `folder`, which is new and empty.
     /// `live`: also write live/mic.wav and live/system.wav as they record, for live transcription.
     func start(in folder: URL, live: Bool) async throws {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard let firstDisplay = content.displays.first else { throw RecorderError.noDisplay }
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         videoDone = DispatchGroup()
 
         for (n, display) in content.displays.enumerated() {
@@ -53,14 +57,23 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
 
         do {
             for stream in streams { try await stream.startCapture() }
+            started = .now
         } catch {
             _ = await stop()
             throw error
         }
     }
 
+    /// Called every second while recording: what isn't being recorded right now. When the microphone
+    /// is gone (a headset ran out), goes on with the one that is the default now.
+    func problems() -> [String] {
+        if let mic, mic.error == nil, mic.quiet(since: started) > 2, let id = AVCaptureDevice.default(for: .audio)?.uniqueID { useMicrophone(id) }
+        return [mic, system].compactMap { $0?.problem(since: started) }
+    }
+
     /// Stops everything and returns problems worth showing (empty when all files are good).
     func stop() async -> [String] {
+        let length = started.duration(to: .now).seconds
         lock.withLock { stopping = true }
         for stream in streams { try? await stream.stopCapture() }
         let hadVideo = streams.count > 1
@@ -71,11 +84,8 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
         var problems = lock.withLock { videoErrors.map { "video: \($0.localizedDescription)" } }
         // Let buffers already queued reach the writers before closing the files.
         await withCheckedContinuation { done in audioQueue.async { done.resume() } }
-        for (name, writer) in [("system audio", system), ("microphone", mic)] {
-            guard let writer else { continue }
-            await writer.finish()
-            if let error = writer.error { problems.append("\(name): \(error.localizedDescription)") }
-            if writer.buffers == 0 { problems.append("\(name): no audio was received") }
+        for writer in [mic, system] {
+            if let problem = await writer?.finish(length: length) { problems.append(problem) }
         }
         (system, mic) = (nil, nil)
         // Let go of the outputs, so nothing of this recording (such as the system's ⏹) outlives it.

@@ -29,7 +29,7 @@ export function RecordBar() {
     call(method).catch((e: Error) => setError(e.message)).finally(refresh)
   }
 
-  const problem = error || (rec.state === 'idle' && rec.message.startsWith('⚠️') ? rec.message.replace('⚠️ ', '') : '')
+  const problem = error || (rec.message.startsWith('⚠️') ? rec.message.replace('⚠️ ', '') : '')
 
   return (
     <div className="record-bar">

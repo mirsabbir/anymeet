@@ -23,6 +23,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var liveRun = false
     private var lastMessage = "Ready" { didSet { NotificationCenter.default.post(name: Self.recordingChanged, object: nil) } }
     private var ticker: Timer?
+    /// What isn't being recorded right now.
+    private var problems: [String] = []
+    /// What the last recording misses; stays in front of every later message until the next one starts.
+    private var loss = ""
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Self.shared = self
@@ -48,7 +52,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self, case .recording = self.state else { return }  // the other stream reporting in
                 Task { @MainActor in
                     await self.stop()
-                    self.notify("Recording stopped", Self.stopReason(error))
+                    self.notify("Recording stopped", Self.stopReason(error) + (self.loss.isEmpty ? " The recording is saved." : ""))
                 }
             }
         }
@@ -132,17 +136,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor func start() async {
         guard case .idle = state else { return }  // the tray and the window can both ask
-        guard await permissionsGranted() else { return }
-        let name = DateFormatter.folderName.string(from: Date())
-        let folder = Preferences.meetingsRoot.appending(path: name)
-        state = .starting
+        state = .starting  // before the first wait: a double click is one Start
+        guard await permissionsGranted() else { state = .idle; return }
         let live = Preferences.transcribeMode == "live"
         do {
-            try await recorder.start(in: folder, live: live)
+            let folder = try MeetingStore.newFolder()
+            do { try await recorder.start(in: folder, live: live) } catch {
+                rmdir(folder.path)  // only when it's empty
+                throw error
+            }
             self.folder = folder
+            loss = ""
             lastMessage = "Recording"
             state = .recording(Date())
-            ticker = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.render() }
+            ticker = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
             liveRun = live && TranscriptionRunner.shared.start(folder, live: true) { [weak self] ok in
                 self?.transcriptFinished(ok, folder)
             }
@@ -153,30 +160,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Every second while recording: the timer, and a warning as soon as something isn't being recorded.
+    private func tick() {
+        let now = recorder.problems()
+        if !now.isEmpty {
+            let warning = "⚠️ Problem: " + now.joined(separator: "; ") + ". Stop and start again."
+            if lastMessage != warning { lastMessage = warning }
+            if now.count > problems.count {
+                notify("Recording problem", warning)
+                // macOS hides menu-bar icons that don't fit beside the notch; then the window has to say it.
+                if !iconVisible { MainActor.assumeIsolated { WebWindows.shared.showMeetings() } }
+            }
+        } else if !problems.isEmpty {
+            lastMessage = "Recording"
+        }
+        problems = now
+        render()
+    }
+
     /// Stops recording. In live mode the transcriber is already running and is told the
     /// recording is over; in "after" mode it starts now; `transcribe: false` skips that.
     @MainActor func stop(transcribe: Bool = true) async {
         guard case .recording = state else { return }
         state = .stopping
         ticker?.invalidate()
-        let problems = await recorder.stop()
+        let missing = await recorder.stop()
+        problems = []
+        loss = missing.isEmpty ? "" : "⚠️ " + missing.joined(separator: "; ")
         state = .idle
         guard let folder else { return }
         NotificationCenter.default.post(name: TranscriptionRunner.meetingsChanged, object: nil)
-        if !problems.isEmpty {
-            lastMessage = "⚠️ " + problems.joined(separator: "; ")
-            notify("Recording problem", lastMessage)
-        } else {
-            lastMessage = "Saved \(folder.lastPathComponent)"
-        }
+        lastMessage = loss.isEmpty ? "Saved \(folder.lastPathComponent)" : loss
+        if !loss.isEmpty { notify("Recording problem", loss) }
         if liveRun {
             // The audio files are closed; this tells the live transcriber to finish.
             FileManager.default.createFile(atPath: folder.appending(path: "live/done").path, contents: nil)
             liveRun = false
-            lastMessage = "Finishing the live transcript"
+            say("Finishing the live transcript")
         } else if transcribe && Preferences.transcribeMode == "after" {
             let started = TranscriptionRunner.shared.start(folder) { [weak self] ok in self?.transcriptFinished(ok, folder) }
-            lastMessage = started ? "Transcribing \(folder.lastPathComponent)" : "⚠️ Can't transcribe: \(TranscriptionRunner.shared.lastError)"
+            say(started ? "Transcribing \(folder.lastPathComponent)" : "⚠️ Can't transcribe: \(TranscriptionRunner.shared.lastError)")
         } else if transcribe {
             CloudJobs.afterTranscript(folder)  // transcription is off: nothing to wait for before the backup
         }
@@ -184,18 +207,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @MainActor private func transcriptFinished(_ ok: Bool, _ folder: URL) {
-        lastMessage = ok ? "Transcript ready: \(folder.lastPathComponent)" : "⚠️ Transcription problem, see the meeting page"
+        say(ok ? "Transcript ready: \(folder.lastPathComponent)" : "⚠️ Transcription problem, see the meeting page")
         notify(ok ? "Transcript ready" : "Transcription problem", folder.lastPathComponent)
         render()
     }
+
+    private func say(_ text: String) { lastMessage = loss.isEmpty ? text : "\(loss) · \(text)" }
 
     private static func stopReason(_ error: Error) -> String {
         let e = error as NSError
         if error as? RecorderError == .stoppedFromMenuBar
             || (e.domain == SCStreamErrorDomain && e.code == SCStreamError.Code.userStopped.rawValue) {
-            return "Stopped from the macOS menu bar. The recording is saved."
+            return "Stopped from the macOS menu bar."
         }
-        return "macOS stopped the capture (\(error.localizedDescription)). The recording is saved."
+        return "macOS stopped the capture (\(error.localizedDescription))."
     }
 
     @MainActor private func permissionsGranted() async -> Bool {
@@ -273,6 +298,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         (shownIcon, statusItem.button?.contentTintColor == .systemRed, statusItem.button?.title ?? "")
     }
 
+    var iconVisible: Bool { statusItem.button?.window?.occlusionState.contains(.visible) == true }
+
     /// Makes the capture report that macOS stopped it, like the system indicator's Stop.
     func simulateSystemStop() async { await recorder.simulateSystemStop() }
 
@@ -314,7 +341,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let button = statusItem.button else { return }
         let transcribing = !TranscriptionRunner.shared.running.isEmpty
         let (icon, tint, title): (String, NSColor?, String) = switch state {
-        case .recording(let since): ("bubble", .systemRed, " " + Self.clock(Date().timeIntervalSince(since)))
+        case .recording(let since) where problems.isEmpty: ("bubble", .systemRed, " " + Self.clock(Date().timeIntervalSince(since)))
+        case .recording(let since): ("exclamationmark.triangle.fill", .systemOrange, " " + Self.clock(Date().timeIntervalSince(since)))
         case .starting, .stopping: ("hourglass", nil, "")
         case .idle: (transcribing ? "text.bubble" : "bubble", nil, "")
         }
@@ -380,7 +408,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
     }
 
-    private static func clock(_ seconds: TimeInterval) -> String {
+    static func clock(_ seconds: TimeInterval) -> String {
         let s = Int(seconds)
         return s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, s % 3600 / 60, s % 60)
                          : String(format: "%02d:%02d", s / 60, s % 60)
