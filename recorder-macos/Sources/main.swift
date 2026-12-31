@@ -25,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var ticker: Timer?
     /// What isn't being recorded right now.
     private var problems: [String] = []
+    private var messageBefore = ""  // the message to go back to when they are over
     /// What the last recording misses; stays in front of every later message until the next one starts.
     private var loss = ""
 
@@ -48,12 +49,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // indicator in the menu bar, or a display goes away. Treat that as a full Stop, so
         // the files are closed and transcribed instead of the app still showing "recording".
         recorder.onStreamError = { [weak self] error in
-            DispatchQueue.main.async {
+            Task { @MainActor in
                 guard let self, case .recording = self.state else { return }  // the other stream reporting in
-                Task { @MainActor in
-                    await self.stop()
-                    self.notify("Recording stopped", Self.stopReason(error) + (self.loss.isEmpty ? " The recording is saved." : ""))
-                }
+                await self.stop()
+                self.notify("Recording stopped", Self.stopReason(error) + (self.loss.isEmpty ? " The recording is saved." : ""))
             }
         }
         NotificationCenter.default.addObserver(forName: TranscriptionRunner.meetingsChanged, object: nil, queue: .main) { [weak self] _ in
@@ -99,9 +98,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if !systemQuit && !Self.confirmQuit(jobs) { return .terminateCancel }
             CloudJobs.stopAll()
         }
-        guard case .recording = state else { return .terminateNow }
+        if case .idle = state { return .terminateNow }
         Task { @MainActor in
-            await stop(transcribe: false)  // or the audio files stay open and lose their end
+            while recording["state"] as? String != "idle" {  // or the audio files stay open and lose their end
+                await stop(transcribe: false)
+                try? await Task.sleep(for: .milliseconds(100))
+            }
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
@@ -170,6 +172,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Every second while recording: the timer, and a warning as soon as something isn't being recorded.
     private func tick() {
         let now = recorder.problems()
+        if problems.isEmpty { messageBefore = lastMessage }
         if !now.isEmpty {
             let warning = "⚠️ Problem: " + now.joined(separator: "; ") + ". Stop and start again."
             if lastMessage != warning { lastMessage = warning }
@@ -179,7 +182,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if !iconVisible { MainActor.assumeIsolated { WebWindows.shared.showMeetings() } }
             }
         } else if !problems.isEmpty {
-            lastMessage = "Recording"
+            lastMessage = messageBefore
         }
         problems = now
         render()

@@ -6,7 +6,7 @@ import AVFoundation
 /// is slow or its buffers are held on to. So `append` only copies the audio, and a queue of its own
 /// writes it. The file is created on the first buffer, because only then is the source's native
 /// format known. It stays on the recording's clock: another microphone's format is converted, and
-/// time without audio is filled with silence.
+/// time without audio, also before the first buffer, is filled with silence.
 final class AudioFileWriter {
     /// Seconds without audio, while recording or missing from the file after Stop, that are a problem.
     static let patience = 5.0
@@ -19,46 +19,53 @@ final class AudioFileWriter {
     private var input: AVAssetWriterInput?
     private var format: AVAudioFormat?  // the file's, from the first buffer
     private var converter: AVAudioConverter?
-    private var start = CMTime.zero
+    private var start: CMTime?  // the recording's, or else the first buffer's
     private var frames = 0  // written so far
     private var filled = 0  // of those, silence for time without audio
+    private var finished = false
     private let lock = NSLock()
     private var failure: Error?  // under lock
-    private var lastWritten: SuspendingClock.Instant?  // under lock
+    private var lastArrived, lastWritten: SuspendingClock.Instant?  // under lock
 
     /// `live`: also append the audio to this growing WAV for live transcription.
-    init(url: URL, live: URL? = nil) {
+    /// `start`: when the recording starts, on the clock of the buffers.
+    init(url: URL, live: URL? = nil, start: CMTime? = nil) {
         self.url = url
+        self.start = start
         self.live = live.map(LiveWav.init)
         name = url.lastPathComponent.hasPrefix("mic") ? "microphone" : "system audio"
     }
 
     var error: Error? { lock.withLock { failure } }
 
-    /// Seconds since audio last reached the file, or since the recording's start when none has yet.
+    /// Seconds since audio last arrived, or since the recording's start when none has yet.
     func quiet(since start: SuspendingClock.Instant) -> Double {
-        max(lock.withLock { lastWritten } ?? start, start).duration(to: .now).seconds
+        max(lock.withLock { lastArrived } ?? start, start).duration(to: .now).seconds
     }
 
     /// Why this source isn't being recorded right now, or nil. Any thread.
     func problem(since start: SuspendingClock.Instant) -> String? {
         if let error { return "the \(name) is not being recorded (\(error.localizedDescription))" }
-        return quiet(since: start) > Self.patience ? "the \(name) is not being recorded (no audio arrives)" : nil
+        if quiet(since: start) > Self.patience { return "the \(name) is not being recorded (no audio arrives)" }
+        // The disk hangs: the audio waits in memory and is still written if the disk comes back.
+        let waiting = max(lock.withLock { lastWritten } ?? start, start).duration(to: .now).seconds
+        return waiting > Self.patience * 2 ? "the \(name) can't be written to the disk" : nil
     }
 
     /// Takes the next buffer; they must come in order.
     func append(_ buffer: CMSampleBuffer) {
         guard let audio = AVAudioPCMBuffer(copying: buffer) else { return }
+        lock.withLock { lastArrived = .now }
         let time = buffer.presentationTimeStamp
         queue.async { self.write(audio, at: time) }
     }
 
     private func write(_ audio: AVAudioPCMBuffer, at time: CMTime) {
-        guard error == nil else { return }
-        if writer == nil { open(audio.format, at: time) }
-        guard let format, let audio = converted(audio, to: format) else { return }
+        guard error == nil, !finished else { return }
+        if writer == nil { open(audio.format, at: start ?? time) }
+        guard let format, let start, let audio = converted(audio, to: format) else { return }
         let missing = Int((time - start).seconds * format.sampleRate) - frames
-        if missing > Int(format.sampleRate / 2) {
+        if missing > (frames == 0 ? 0 : Int(format.sampleRate / 2)) {
             for from in stride(from: 0, to: missing, by: Int(format.sampleRate)) where error == nil {
                 put(.silence(format, frames: min(missing - from, Int(format.sampleRate))))
             }
@@ -74,7 +81,7 @@ final class AudioFileWriter {
             writer.movieFragmentInterval = CMTime(value: 5, timescale: 1)  // a crash or a full disk costs seconds, not the whole file
             let input = AVAssetWriterInput(mediaType: .audio, outputSettings: [
                 AVFormatIDKey: kAudioFormatMPEG4AAC,
-                AVSampleRateKey: format.sampleRate,
+                AVSampleRateKey: min(format.sampleRate, 48_000),  // AAC's limit: AVAssetWriter ends the app above it
                 AVNumberOfChannelsKey: min(Int(format.channelCount), 2),
             ], sourceFormatHint: format.formatDescription)
             input.expectsMediaDataInRealTime = true
@@ -89,7 +96,10 @@ final class AudioFileWriter {
 
     private func converted(_ audio: AVAudioPCMBuffer, to format: AVAudioFormat) -> AVAudioPCMBuffer? {
         if audio.format == format { return audio }
-        if converter?.inputFormat != audio.format { converter = AVAudioConverter(from: audio.format, to: format) }
+        if converter?.inputFormat != audio.format {
+            converter = AVAudioConverter(from: audio.format, to: format)
+            converter?.downmix = true  // the voice can be on any channel
+        }
         let room = AVAudioFrameCount(Double(audio.frameLength) * format.sampleRate / audio.format.sampleRate) + 1_024
         guard let converter, let result = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: room) else { return nil }
         var given = false
@@ -104,9 +114,9 @@ final class AudioFileWriter {
     /// Adds audio to the end of the file. The writer is busy for a moment after a burst: waiting
     /// for it keeps audio that would otherwise be lost.
     private func put(_ audio: AVAudioPCMBuffer) {
-        guard let writer, let input, let format, audio.frameLength > 0 else { return }
+        guard let writer, let input, let format, let start, audio.frameLength > 0 else { return }
         let end = start + CMTime(value: CMTimeValue(frames), timescale: CMTimeScale(format.sampleRate))
-        let limit = SuspendingClock.now + .seconds(30)
+        let limit = SuspendingClock.now + .seconds(300)
         while !input.isReadyForMoreMediaData && writer.status == .writing && .now < limit { usleep(2_000) }
         guard input.isReadyForMoreMediaData, let buffer = audio.sampleBuffer(at: end), input.append(buffer) else {
             return fail(writer.error ?? CocoaError(.fileWriteUnknown))
@@ -120,7 +130,12 @@ final class AudioFileWriter {
     /// Closes the file. Returns what a recording of `length` seconds misses in it, or nil.
     @discardableResult
     func finish(length: Double = 0) async -> String? {
-        await withCheckedContinuation { done in queue.async { done.resume() } }  // audio still waiting to be written
+        await withCheckedContinuation { done in  // after the audio still waiting to be written
+            queue.async {
+                self.finished = true
+                done.resume()
+            }
+        }
         live?.close()
         if let writer, writer.status == .writing {
             input?.markAsFinished()
@@ -151,12 +166,28 @@ final class AudioFileWriter {
 }
 
 extension AVAudioPCMBuffer {
-    /// A copy of a sample buffer's audio, which doesn't hold on to the buffer.
+    /// A copy of a sample buffer's audio, which doesn't hold on to the buffer. More than two channels
+    /// (a studio interface; the voice can be on any of them) are added up to one: AVAudioFormat needs
+    /// a layout for them, which such devices don't give.
     convenience init?(copying buffer: CMSampleBuffer) {
-        guard buffer.isValid, let description = buffer.formatDescription else { return nil }
-        self.init(pcmFormat: AVAudioFormat(cmAudioFormatDescription: description), frameCapacity: AVAudioFrameCount(buffer.numSamples))
-        frameLength = AVAudioFrameCount(buffer.numSamples)
-        guard CMSampleBufferCopyPCMDataIntoAudioBufferList(buffer, at: 0, frameCount: Int32(buffer.numSamples), into: mutableAudioBufferList) == noErr else { return nil }
+        guard buffer.isValid, let description = buffer.formatDescription, let source = description.audioStreamBasicDescription else { return nil }
+        let frames = buffer.numSamples, many = source.mChannelsPerFrame > 2
+        let format = many ? AVAudioFormat(standardFormatWithSampleRate: source.mSampleRate, channels: 1)! : AVAudioFormat(cmAudioFormatDescription: description)
+        self.init(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames))
+        frameLength = AVAudioFrameCount(frames)
+        guard many else {
+            guard CMSampleBufferCopyPCMDataIntoAudioBufferList(buffer, at: 0, frameCount: Int32(frames), into: mutableAudioBufferList) == noErr else { return nil }
+            return
+        }
+        guard source.mFormatFlags & kAudioFormatFlagIsFloat != 0, source.mBitsPerChannel == 32, let sum = floatChannelData?[0] else { return nil }
+        memset(sum, 0, frames * 4)
+        try? buffer.withAudioBufferList { list, _ in
+            for part in list {
+                let channels = Int(part.mNumberChannels)
+                guard let samples = part.mData?.assumingMemoryBound(to: Float.self) else { continue }
+                for i in 0..<frames * channels { sum[i / channels] += samples[i] }
+            }
+        }
     }
 
     static func silence(_ format: AVAudioFormat, frames: Int) -> AVAudioPCMBuffer {

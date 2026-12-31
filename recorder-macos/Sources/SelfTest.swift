@@ -374,7 +374,9 @@ enum SelfTest {
             let got = MeetingStore.startedAt(id: id, folder: made)
             check("started at: \(id)", got == expected, got)
         }
-        check("started at: a folder with another name uses its creation date", !MeetingStore.startedAt(id: "Team lunch", folder: made).isEmpty, "")
+        let created = (try? made.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
+        let other = MeetingStore.startedAt(id: "Team lunch", folder: made)
+        check("started at: a folder with another name uses its creation date", other == created.formatted(.verbatim("\(year: .defaultDigits)-\(month: .twoDigits)-\(day: .twoDigits)T\(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits)", timeZone: .current, calendar: .current)), other)
 
         let savedMode = UserDefaults.standard.string(forKey: "transcribeMode"), savedBackup = Preferences.autoBackup
         Preferences.transcribeMode = "off"
@@ -442,7 +444,7 @@ enum SelfTest {
         // The microphone fails while recording: the menu bar, the window and a notification say so within 10 s.
         for (fault, name) in [(MicFault.writer, "file can't be written"), (.audio, "audio stops")] {
             guard let folder = await start() else { check("microphone \(name): recording started", false, message()); continue }
-            WebWindows.shared.showMeetings()
+            WebWindows.shared.window("meetings")?.0.close()
             try? await Task.sleep(for: .seconds(4))
             app.lastNotification = ""
             let broke = Date()
@@ -456,12 +458,12 @@ enum SelfTest {
                 check("microphone \(name): recorded again by itself", abs(saved - length) < 2 && message().hasPrefix("Saved"), String(format: "%.1f of %.1f s · ", saved, length) + message())
             } else {
                 let shown = await wait(15, { app.menuBarLook().icon != "bubble" && message().hasPrefix("⚠️") })
+                let hidden = !app.iconVisible, opened = WebWindows.shared.window("meetings") != nil
                 let took = Date().timeIntervalSince(broke)
                 check("microphone \(name): shown within 10 s", shown && took <= 10, String(format: "%.1f s · ", took) + message())
                 check("microphone \(name): menu-bar icon changed, timer still running", app.menuBarLook().icon == "exclamationmark.triangle.fill" && app.menuBarLook().title.contains(":"), "\(app.menuBarLook())")
                 check("microphone \(name): notification sent", app.lastNotification.contains("microphone"), app.lastNotification)
-                let opened = WebWindows.shared.window("meetings") != nil
-                check("microphone \(name): the window opens when the icon is hidden", app.iconVisible || opened, "icon visible: \(app.iconVisible), window opened: \(opened)")
+                check("microphone \(name): the window opens when the icon is hidden", opened || !hidden, "icon hidden: \(hidden), window opened: \(opened)")
                 WebWindows.shared.showMeetings()
                 try? await Task.sleep(for: .seconds(2))
                 let page = (try? await WebWindows.shared.window("meetings")?.1.evaluateJavaScript("document.querySelector('.rec-problem')?.innerText ?? ''")) as? String ?? ""
@@ -497,9 +499,16 @@ enum SelfTest {
             }
         }
         func result(_ writer: AudioFileWriter, _ seconds: Double) async -> (Bool, String) {
-            await writer.finish()
+            let problem = await writer.finish(length: seconds)
             let saved = await AudioFileWriter.seconds(of: writer.url)
-            return (writer.error == nil && abs(saved - seconds) < 0.3, String(format: "%.2f of %.0f s ", saved, seconds) + (writer.error?.localizedDescription ?? ""))
+            return (writer.error == nil && abs(saved - seconds) < 0.3, String(format: "%.2f of %.0f s ", saved, seconds) + (problem ?? ""))
+        }
+        /// The loudest sample between two moments of a file.
+        func peak(_ url: URL, _ from: Double, _ to: Double) -> Float {
+            guard let file = try? AVAudioFile(forReading: url), let audio = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)),
+                  (try? file.read(into: audio)) != nil, let samples = audio.floatChannelData?[0] else { return -1 }
+            let rate = file.processingFormat.sampleRate
+            return (Int(from * rate)..<min(Int(to * rate), Int(audio.frameLength))).reduce(0) { max($0, abs(samples[$1])) }
         }
 
         let normal = AudioFileWriter(url: folder.appending(path: "normal.m4a"))
@@ -517,15 +526,32 @@ enum SelfTest {
         check("writer: an existing file is left as it is", fingerprint(folder) == before, "")
 
         let gap = AudioFileWriter(url: folder.appending(path: "gap.m4a"))
-        write(Array(0..<80) + Array(130..<200), mic, to: gap)
+        write(Array(0..<80) + Array(150..<200), mic, to: gap)
         (ok, detail) = await result(gap, 20)
-        check("writer: 5 s without audio stay 5 s, so the tracks stay in step", ok, detail)
+        check("writer: 7 s without audio stay 7 s, so the tracks stay in step", ok, detail)
+        check("writer: the silence is where the audio was missing", peak(gap.url, 6, 7.8) > 0.2 && peak(gap.url, 8.2, 14.8) < 0.01 && peak(gap.url, 15.2, 19) > 0.2, "")
+        check("writer: audio missing in the middle is reported after Stop", detail.contains("only 00:13 of 00:20"), detail)
+
+        let late = AudioFileWriter(url: folder.appending(path: "late.m4a"), start: CMTime(value: 1_000, timescale: 10))
+        write(30..<200, mic, to: late)
+        (ok, detail) = await result(late, 20)
+        check("writer: a microphone that starts 3 s late stays 3 s late", ok && peak(late.url, 0, 2.8) < 0.01 && peak(late.url, 3.2, 19) > 0.2, detail)
 
         let other = AudioFileWriter(url: folder.appending(path: "other.m4a"))
         write(0..<100, mic, to: other)
         write(100..<200, AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1)!, to: other)
         (ok, detail) = await result(other, 20)
-        check("writer: another microphone's format half way is recorded too", ok, detail)
+        check("writer: another microphone's format half way is recorded too", ok && peak(other.url, 11, 19) > 0.2, detail)
+
+        for (rate, channels) in [(96_000.0, 1), (192_000, 2), (48_000, 8)] {  // studio interfaces
+            let layout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | UInt32(channels))!
+            let format = channels > 2 ? AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, interleaved: false, channelLayout: layout)
+                                      : AVAudioFormat(standardFormatWithSampleRate: rate, channels: AVAudioChannelCount(channels))!
+            let studio = AudioFileWriter(url: folder.appending(path: "studio-\(Int(rate))-\(channels).m4a"))
+            write(0..<100, format, to: studio)
+            (ok, detail) = await result(studio, 10)
+            check("writer: \(Int(rate / 1000)) kHz, \(channels) channels are recorded", ok && peak(studio.url, 1, 9) > 0.2, detail)
+        }
 
         // What a crash or a full disk leaves behind: the file as it is while still being written.
         let open = AudioFileWriter(url: folder.appending(path: "open.m4a")), cut = folder.appending(path: "cut.m4a")
