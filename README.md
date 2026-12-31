@@ -168,6 +168,12 @@ recorder-macos/build.sh && recorder-macos/build.noindex/AnyMeet.app/Contents/Mac
 
 The macOS self-test drives the real app: it records (with `--fake-capture`, a spoken test clip instead of the screen), stops from the menu-bar item, runs the transcriber after the meeting and live (the transcript must appear while still recording), checks the menu-bar icon at every step, pastes into the API key field and copies to the clipboard, then writes a pass/fail report. Without `--fake-capture`, start it with `open -a AnyMeet --args --self-test <report.json>` so the real screen capture runs under AnyMeet's own permission. It also plays a track from the transcript inside the app, and stops the way the system's ⏹ in the menu bar does (that button stops only the screen video, so AnyMeet has to notice and stop the rest). Last, it checks the GPU/processor choice and the speakers switch in Settings, and renames a speaker on a meeting page by clicking it and typing, which must rewrite the transcript files.
 
+It ends with the recordings themselves, which `--recording-test` runs alone (also in GitHub Actions, with `--fake-capture`): Start, Stop, Start within one minute makes two folders and leaves the first one unchanged, a double click is one recording, every file is as long as the recording, and a microphone whose file fails or that goes away shows within 10 seconds. Without `--fake-capture` it records the real screen, microphone and system audio and takes about three minutes; `-meetingsRoot <folder>` keeps the test recordings out of `~/Meetings`:
+
+```bash
+recorder-macos/build.noindex/AnyMeet.app/Contents/MacOS/AnyMeet -meetingsRoot /tmp/anymeet-meetings --self-test /tmp/anymeet-recording.json --recording-test
+```
+
 `--speakers-test` records a WAV of several voices as the system audio (`--fake-system`, 16 kHz mono) with "Tell speakers apart" on, transcribes it after the meeting and live, and checks that "Others" comes out as Speaker 1, Speaker 2…. It needs the speaker model downloaded:
 
 ```bash
@@ -182,7 +188,7 @@ HF_HOME=$(mktemp -d) recorder-macos/build.noindex/AnyMeet.app/Contents/MacOS/Any
 
 `tests/test_cloud.py` runs the backup client against an in-process fake of the server and S3: a crash mid-upload resumes without sending parts again, dropped connections and server errors, damaged parts, a long outage, Stop, freeing space, a cut and a killed download, and sync.
 
-GitHub Actions runs the transcriber tests and builds on every push.
+GitHub Actions runs the transcriber tests, both builds, and the recording checks of both apps (`AnyMeet.exe --self-test report.txt` on Windows) on every push. Neither uses a real screen or sound device there.
 
 ## License
 

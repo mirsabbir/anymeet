@@ -664,7 +664,7 @@ enum SelfTest {
     private static func cloudTest(copying source: URL, shots: URL, _ check: (String, Bool, String) -> Void,
                                   _ wait: (Double, () -> Bool) async -> Bool) async {
         guard Preferences.cloudReady else { return check("cloud: set up in Settings", false, "no server address or token") }
-        let id = "2000-01-01_0000"
+        let id = "2000-01-01_0000_2"  // a second recording in one minute: its _2 must survive the round trip
         let folder = Preferences.meetingsRoot.appending(path: id)
         try? FileManager.default.removeItem(at: folder)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
