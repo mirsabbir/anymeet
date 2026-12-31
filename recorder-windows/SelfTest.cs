@@ -119,17 +119,8 @@ static class SelfTest
         check($"{name}: shown within 10 s", track.Problem != null && took <= 10, $"{took:0.0} s, {track.Problem ?? "nothing shown"}");
     }
 
-    /// <summary>Playable seconds of a file, or of the one audio file in a folder; 0 when it can't be read.</summary>
-    static double Seconds(string path)
-    {
-        try
-        {
-            if (Directory.Exists(path)) path = Directory.GetFiles(path).Single();
-            using WaveStream reader = path.EndsWith(".wav") ? new WaveFileReader(path) : new MediaFoundationReader(path);
-            return reader.TotalTime.TotalSeconds;
-        }
-        catch { return 0; }
-    }
+    /// <summary>Playable seconds of a file, or of the one audio file in a folder.</summary>
+    static double Seconds(string path) => MeetingStore.Seconds(Directory.Exists(path) ? Directory.GetFiles(path).Single() : path);
 
     /// <summary>A sound device that sends a 440 Hz tone, 100 ms at a time.</summary>
     sealed class FakeDevice : IWaveIn
