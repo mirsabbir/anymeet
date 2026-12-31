@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using NAudio.CoreAudioApi;
 using NAudio.MediaFoundation;
 using NAudio.Wave;
 
@@ -39,7 +38,7 @@ sealed class AudioTrack : IDisposable
     {
         this.loopback = loopback;
         label = loopback ? "system audio" : "microphone";
-        capture = source ?? (loopback ? new WasapiLoopbackCapture() : new WasapiCapture());
+        capture = source ?? new SoundDevice(loopback);
         wavPath = Path.Combine(folder, name + ".wav");
         m4aPath = Path.Combine(folder, name + ".m4a");
         file = new FileStream(wavPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read);
@@ -82,10 +81,11 @@ sealed class AudioTrack : IDisposable
             Emit(buffer, count);
             written += count;
             received += count;
-            lastAudio = clock.Elapsed;
-            if (lastAudio - lastFlush < TimeSpan.FromSeconds(1)) return;
+            var now = clock.Elapsed;
+            if (count > 0) lastAudio = now;
+            if (now - lastFlush < TimeSpan.FromSeconds(1)) return;
             writer.Flush();  // also writes the length into the header: a crash costs a second, not the whole file
-            lastFlush = lastAudio;
+            lastFlush = now;
         }
     }
 
@@ -134,22 +134,31 @@ sealed class AudioTrack : IDisposable
 
         // Silence was filled in for time without audio, so for the microphone count what it sent.
         var saved = Math.Min(MeetingStore.Seconds(path), loopback ? double.MaxValue : (double)received / capture.WaveFormat.AverageBytesPerSecond);
-        var missing = length.TotalSeconds - saved > Math.Min(Patience, length.TotalSeconds / 2);
+        var missing = length.TotalSeconds - saved > Math.Min(Patience, 1 + length.TotalSeconds / 2);
         if (!missing && error == null) return null;
         var what = missing ? $"only {TrayApp.Clock(TimeSpan.FromSeconds(saved))} of {TrayApp.Clock(length)} was recorded" : null;
         return $"{label}: " + string.Join(", ", new[] { what, error?.Message }.Where(x => x != null));
     }
 
+    /// <summary>Encodes the WAV to .m4a and returns the file to keep: the WAV when that isn't possible.</summary>
     string Encode()
     {
-        using (var reader = new WaveFileReader(wavPath))
+        try
         {
-            if (reader.WaveFormat.Channels > 2) return wavPath;  // AAC here takes mono or stereo; keep the WAV
-            MediaFoundationApi.Startup();
-            MediaFoundationEncoder.EncodeToAac(reader.ToSampleProvider().ToWaveProvider16(), m4aPath, 128_000);
+            using (var reader = new WaveFileReader(wavPath))
+            {
+                MediaFoundationApi.Startup();
+                MediaFoundationEncoder.EncodeToAac(reader.ToSampleProvider().ToWaveProvider16(), m4aPath, 128_000);
+            }
+            if (MeetingStore.Seconds(m4aPath) < MeetingStore.Seconds(wavPath) - 1) throw new IOException("the .m4a is too short");
+            File.Delete(wavPath);
+            return m4aPath;
         }
-        File.Delete(wavPath);
-        return m4aPath;
+        catch (Exception)  // Windows encodes mono or stereo at 44.1 or 48 kHz only, or the disk is full
+        {
+            File.Delete(m4aPath);
+            return wavPath;
+        }
     }
 
     public void Dispose()
