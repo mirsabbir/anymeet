@@ -5,7 +5,9 @@ import Metal
 /// key live in ~/Library/Application Support/AnyMeet (glossary.txt, .env),
 /// the folder the `transcribe` command reads, so the UI and the CLI never disagree.
 enum Preferences {
-    static let meetingsRoot = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Meetings")
+    /// ~/Meetings; `-meetingsRoot <path>` on the command line keeps test recordings out of it.
+    static let meetingsRoot = UserDefaults.standard.string(forKey: "meetingsRoot").map { URL(filePath: $0) }
+        ?? FileManager.default.homeDirectoryForCurrentUser.appending(path: "Meetings")
     /// The transcriber project: the `transcriberProject` default if set
     /// (`defaults write com.mirsabbir.anymeet transcriberProject <path>`), else
     /// the path baked in by build.sh. A CI build's baked path doesn't exist here.

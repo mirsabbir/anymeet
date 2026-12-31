@@ -51,6 +51,35 @@ final class AudioFileWriter {
         await writer.finishWriting()
         if writer.status == .failed { error = writer.error }
     }
+
+    /// Self-test: audio with another number of channels makes AVAssetWriter fail for good, as a full disk does.
+    func breakForTest() {
+        guard let input, let channels = input.sourceFormatHint?.audioStreamBasicDescription?.mChannelsPerFrame else { return }
+        while !input.isReadyForMoreMediaData && writer?.status == .writing { usleep(2_000) }
+        let other = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: channels == 1 ? 2 : 1)!
+        if let buffer = AVAudioPCMBuffer.silence(other, frames: 4_800).sampleBuffer(at: CMClockGetHostTimeClock().time) { input.append(buffer) }
+    }
+}
+
+extension AVAudioPCMBuffer {
+    static func silence(_ format: AVAudioFormat, frames: Int) -> AVAudioPCMBuffer {
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames))!
+        buffer.frameLength = AVAudioFrameCount(frames)
+        for part in UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList) { memset(part.mData, 0, Int(part.mDataByteSize)) }
+        return buffer
+    }
+
+    /// This audio in the form ScreenCaptureKit delivers it, starting at `time`.
+    func sampleBuffer(at time: CMTime) -> CMSampleBuffer? {
+        var result: CMSampleBuffer?
+        var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: CMTimeScale(format.sampleRate)), presentationTimeStamp: time, decodeTimeStamp: .invalid)
+        CMSampleBufferCreate(allocator: nil, dataBuffer: nil, dataReady: false, makeDataReadyCallback: nil, refcon: nil,
+                             formatDescription: format.formatDescription, sampleCount: CMItemCount(frameLength), sampleTimingEntryCount: 1,
+                             sampleTimingArray: &timing, sampleSizeEntryCount: 0, sampleSizeArray: nil, sampleBufferOut: &result)
+        guard let result, CMSampleBufferSetDataBufferFromAudioBufferList(result, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil,
+                                                                         flags: 0, bufferList: audioBufferList) == noErr else { return nil }
+        return result
+    }
 }
 
 /// A WAV that grows while recording: the first channel as 32-bit float at the

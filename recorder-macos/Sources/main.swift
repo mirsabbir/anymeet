@@ -279,6 +279,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Stops the capture the way the system's ⏹ in the menu bar does.
     func simulateMenuBarStop() async { await recorder.simulateMenuBarStop() }
 
+    /// Makes the microphone fail while recording.
+    func breakMicrophone(_ fault: MicFault) async { await recorder.breakMicrophone(fault) }
+
+    var lastNotification = ""
+
     /// Menu-bar items this process has: AnyMeet's own, plus the system's ⏹ while recording real screens.
     var menuBarItemCount: Int { NSApp.windows.filter { String(describing: type(of: $0)).contains("StatusBarWindow") }.count }
 
@@ -363,6 +368,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func openSettings() { MainActor.assumeIsolated { WebWindows.shared.showSettings() } }
 
     private func notify(_ title: String, _ body: String) {
+        lastNotification = "\(title): \(body)"
         let script = "display notification \(Self.quoted(body)) with title \(Self.quoted(title))"
         let p = Process()
         p.executableURL = URL(filePath: "/usr/bin/osascript")

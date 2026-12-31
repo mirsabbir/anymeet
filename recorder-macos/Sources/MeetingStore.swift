@@ -95,7 +95,7 @@ enum MeetingStore {
 
     private static func readTranscript(_ folder: URL) -> [String: Any]? { readJSON(folder, "transcript.json") }
 
-    private static func startedAt(id: String, folder: URL) -> String {
+    static func startedAt(id: String, folder: URL) -> String {
         let parse = DateFormatter()
         parse.dateFormat = "yyyy-MM-dd_HHmm"
         let created = (try? folder.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? Date()

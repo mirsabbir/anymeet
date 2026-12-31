@@ -143,6 +143,16 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
         stream(first, didStopWithError: SCStreamError(.userStopped))
     }
 
+    /// Records from this input device from now on.
+    func useMicrophone(_ id: String) {
+        let config = Self.audioConfig()
+        config.microphoneCaptureDeviceID = id
+        streams.last?.updateConfiguration(config) { _ in }  // the audio stream
+    }
+
+    /// Self-test: the microphone's file can't be written any more.
+    func breakMicrophoneFile() { audioQueue.async { self.mic?.breakForTest() } }
+
     func recordingOutputDidFinishRecording(_ recordingOutput: SCRecordingOutput) {
         markVideoDone(recordingOutput, error: nil)
     }
